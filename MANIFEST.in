@@ -1,0 +1,5 @@
+include README.md
+include LICENSE
+include gerber_renderer/*.c
+include gerber_renderer/*.h
+recursive-include tests *.py *.md
