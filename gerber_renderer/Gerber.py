@@ -1,885 +1,620 @@
-import math
-import zipfile
+"""High-level Board and single-file Gerber/Excellon rendering API.
+
+Preserves full backwards compatibility with `from gerber_renderer import Gerber; Gerber.Board(...)`
+while adding single-file support, robust multi-EDA layer identification, zero-temp-folder in-memory
+ZIP loading, accurate multi-layer alignment, GIL-released native C11 acceleration, multi-core
+parallel layer parsing & rendering, and clean direct SVG/PDF output.
+"""
+
+from __future__ import annotations
+
+import atexit
+import io
 import os
-import re
-import shutil
-import svgwrite
-from svgwrite import cm, mm, inch
-from svglib.svglib import svg2rlg
-import reportlab.graphics as graphics
-from reportlab.graphics import renderPDF
-from reportlab.pdfgen import canvas
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from .excellon import parse_excellon
+from .geometry import RenderLayer, merge_bbox
+from .identify import identify_layer, is_excellon_content, is_gerber_content, should_ignore_path
+from .parser import parse_gerber
+from .pdf import render_layer_pdf
+from .svg import (
+    render_layer_svg,
+    render_layers_svg,
+    render_layers_svg_bytes,
+    render_layers_svg_file,
+)
+
+try:
+    from . import _fast as _native
+except ImportError:
+    _native = None
+
+_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_CANONICAL_KEYS = (
+    "drill",
+    "outline",
+    "top_copper",
+    "top_mask",
+    "top_silk",
+    "bottom_copper",
+    "bottom_mask",
+    "bottom_silk",
+)
+
+
+def _get_executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    if _EXECUTOR is None:
+        workers = min(8, max(2, os.cpu_count() or 4))
+        _EXECUTOR = ThreadPoolExecutor(max_workers=workers)
+        atexit.register(_EXECUTOR.shutdown, wait=False)
+    return _EXECUTOR
+
+
+def _is_binary_bytes(raw: bytes) -> bool:
+    """Detect binary non-Gerber files (e.g. .DS_Store, PNGs) in O(1)."""
+    return b"\x00" in raw[:2048]
+
+
+def _sniff_head(raw: bytes) -> str:
+    """Decode only the first 8 KB for header/format sniffing (zero full-file decode)."""
+    return raw[:8192].decode("latin1", errors="replace")
+
+
+def _decode_text_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin1", errors="replace")
+
+
+def render_file(
+    input_path: Union[str, os.PathLike],
+    output_path: Optional[Union[str, os.PathLike]] = None,
+    color: str = "black",
+    background: Optional[str] = "white",
+    max_height: float = 500.0,
+    margin_mm: float = 0.0,
+    mirrored: bool = False,
+) -> str:
+    """Parse and render a single Gerber or Excellon file directly to SVG.
+
+    Returns the SVG string, and writes it to `output_path` if provided.
+    """
+    path_str = os.fspath(input_path)
+    with open(path_str, "rb") as f:
+        raw = f.read()
+    if _is_binary_bytes(raw):
+        raise ValueError(f"Binary or unreadable Gerber/Excellon file: {path_str}")
+
+    head = _sniff_head(raw)
+    if is_excellon_content(head):
+        layer = parse_excellon(raw)
+    else:
+        layer = parse_gerber(raw, base_dir=os.path.dirname(os.path.abspath(path_str)))
+
+    svg = render_layer_svg(
+        layer,
+        color=color,
+        background=background,
+        max_height=max_height,
+        margin_mm=margin_mm,
+        mirrored=mirrored,
+    )
+    if output_path is not None:
+        out_str = os.fspath(output_path)
+        out_dir = os.path.dirname(out_str)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(out_str, "wb") as f:
+            f.write(svg.encode("utf-8"))
+    return svg
 
 
 class Board:
-    def __init__(self, file, max_height=500, verbose=False):
-        self.width = False
-        self.max_height = max_height
-        self.verbose = verbose
-        self.temp_path = './temp_gerber_files'
+    """PCB Gerber/Excellon board loader and SVG/PDF renderer.
 
-        if not os.path.exists(self.temp_path):
-            os.makedirs(self.temp_path)
+    Accepts:
+      - A `.zip` archive of Gerber/Excellon files (read in-memory, no temp folder clutter).
+      - A directory path containing Gerber/Excellon files (skips .DS_Store, __MACOSX, etc.).
+      - A single Gerber or Excellon file path (Issue #3).
+      - A list/tuple of file paths.
+    """
 
-        if(file[-3:].upper() == 'ZIP'):
-            self.extract_files(file)
+    def __init__(
+        self,
+        file: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+        max_height: float = 500,
+        verbose: bool = False,
+    ) -> None:
+        self.width: float = 0.0
+        self.height: float = 0.0
+        self.min_x: float = 0.0
+        self.min_y: float = 0.0
+        self.max_x: float = 0.0
+        self.max_y: float = 0.0
+        self.unit: str = "mm"
+        self.max_height: float = float(max_height)
+        self.verbose: bool = verbose
+        self.scale: float = 1.0
+        self.drc: bool = False
+
+        self._raw_files: Dict[str, bytes] = {k: b"" for k in _CANONICAL_KEYS}
+        self._files_cache: Optional[Dict[str, str]] = None
+        self._drill_sources: List[Tuple[str, bytes]] = []  # supports multiple PTH + NPTH drill files
+        self._single_source: Optional[Tuple[str, bytes, Optional[str]]] = None
+        self._source_dirs: Dict[str, Optional[str]] = {}
+        self.parsed_layers: Dict[str, Any] = {}
+        self.parsed_drills: List[Any] = []
+        self.board_bbox: Optional[Tuple[float, float, float, float]] = None
+
+        self._load_sources(file)
+        self._parse_all_layers()
+
+    @property
+    def files(self) -> Dict[str, str]:
+        """Lazily decoded dict of identified layer contents (backwards compatible)."""
+        if self._files_cache is None:
+            self._files_cache = {
+                k: (_decode_text_bytes(v) if v else "") for k, v in self._raw_files.items()
+            }
+        return self._files_cache
+
+    def _load_sources(
+        self, source: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]]
+    ) -> None:
+        entries: List[Tuple[str, bytes, Optional[str]]] = []  # (name, raw_bytes, base_dir)
+
+        if isinstance(source, (list, tuple)):
+            for item in source:
+                p = os.fspath(item)
+                if os.path.isfile(p) and not should_ignore_path(p):
+                    with open(p, "rb") as f:
+                        raw = f.read()
+                    if not _is_binary_bytes(raw):
+                        entries.append((os.path.basename(p), raw, os.path.dirname(os.path.abspath(p))))
         else:
-            self.copy_files(file)
+            path_str = os.fspath(source)
+            if not os.path.exists(path_str):
+                raise FileNotFoundError(f"Gerber source not found: {path_str}")
 
-        self.identify_files()
+            if os.path.isfile(path_str):
+                if zipfile.is_zipfile(path_str) or path_str.lower().endswith(".zip"):
+                    if self.verbose:
+                        print("Extracting Files")
+                    with open(path_str, "rb") as f:
+                        zip_bytes = f.read()
+                    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+                        infos = [
+                            info
+                            for info in zf.infolist()
+                            if not info.is_dir() and not should_ignore_path(info.filename)
+                        ]
+                        total_uncomp = sum(info.file_size for info in infos)
+                        if _native is not None and len(infos) >= 2 and total_uncomp >= 262144:
+                            def _read_zip_entry(fname: str) -> Tuple[str, bytes]:
+                                with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as lzf:
+                                    return fname, lzf.read(fname)
 
-    def render(self, output, silk=True, drc=False, board_color='darkgreen', copper_color='green'):
+                            raw_pairs = list(
+                                _get_executor().map(_read_zip_entry, [i.filename for i in infos])
+                            )
+                        else:
+                            raw_pairs = [(info.filename, zf.read(info)) for info in infos]
+                    for fname, raw in raw_pairs:
+                        if not _is_binary_bytes(raw):
+                            entries.append((fname, raw, None))
+                else:
+                    # Single Gerber or Excellon file (Issue #3)
+                    with open(path_str, "rb") as f:
+                        raw = f.read()
+                    if not _is_binary_bytes(raw):
+                        bdir = os.path.dirname(os.path.abspath(path_str))
+                        bname = os.path.basename(path_str)
+                        entries.append((bname, raw, bdir))
+                        self._single_source = (bname, raw, bdir)
+            elif os.path.isdir(path_str):
+                for root, dirs, filenames in os.walk(path_str):
+                    # Prune hidden/system directories like __MACOSX, .git
+                    dirs[:] = [
+                        d
+                        for d in sorted(dirs)
+                        if not d.startswith(".") and d.lower() != "__macosx"
+                    ]
+                    for fn in sorted(filenames):
+                        full = os.path.join(root, fn)
+                        rel = os.path.relpath(full, path_str)
+                        if should_ignore_path(rel):
+                            continue
+                        try:
+                            with open(full, "rb") as f:
+                                raw = f.read()
+                        except OSError:
+                            continue
+                        if not _is_binary_bytes(raw):
+                            entries.append((rel, raw, root))
+
+        self._identify_entries(entries)
+
+    def _identify_entries(self, entries: List[Tuple[str, bytes, Optional[str]]]) -> None:
+        unidentified: List[str] = []
+        for name, raw, base_dir in entries:
+            head = _sniff_head(raw)
+            role = identify_layer(name, head)
+            if role == "drill":
+                self._drill_sources.append((name, raw))
+                if not self._raw_files["drill"]:
+                    self._raw_files["drill"] = raw
+                    self._source_dirs["drill"] = base_dir
+            elif role in self._raw_files:
+                if not self._raw_files[role]:
+                    self._raw_files[role] = raw
+                    self._source_dirs[role] = base_dir
+            elif role in ("top_paste", "bottom_paste", "inner_copper"):
+                self._raw_files[role] = raw
+                self._source_dirs[role] = base_dir
+            else:
+                if len(entries) == 1 and (is_gerber_content(head) or is_excellon_content(head)):
+                    if is_excellon_content(head):
+                        self._drill_sources.append((name, raw))
+                        self._raw_files["drill"] = raw
+                    else:
+                        self._raw_files["top_copper"] = raw
+                        self._source_dirs["top_copper"] = base_dir
+                else:
+                    unidentified.append(name)
+
+        identified_count = sum(1 for v in self._raw_files.values() if v)
+        if identified_count > 0:
+            if self.verbose:
+                loaded = [k for k, v in self._raw_files.items() if v]
+                print(
+                    f"Files Loaded: {', '.join(loaded)}\n"
+                    f"Unidentified Files: {len(unidentified)}"
+                )
+        else:
+            if self.verbose:
+                print(
+                    f"Error identifying files: no recognized Gerber/Excellon layers found "
+                    f"(unidentified: {unidentified})"
+                )
+
+    def _parse_all_layers(self) -> None:
+        gerber_keys = (
+            "outline",
+            "top_copper",
+            "top_mask",
+            "top_silk",
+            "bottom_copper",
+            "bottom_mask",
+            "bottom_silk",
+            "top_paste",
+            "bottom_paste",
+        )
+        jobs: List[Tuple[str, bytes, Optional[str]]] = []
+        total_bytes = 0
+        for key in gerber_keys:
+            raw = self._raw_files.get(key)
+            if raw:
+                jobs.append((key, raw, self._source_dirs.get(key)))
+                total_bytes += len(raw)
+
+        # Parse all Gerber layers concurrently across CPU cores when native GIL-free parser is active
+        if _native is not None and len(jobs) >= 2 and total_bytes >= 65536:
+            ex = _get_executor()
+            futs = [
+                (key, ex.submit(parse_gerber, raw, bdir))
+                for key, raw, bdir in jobs
+            ]
+            for key, fut in futs:
+                self.parsed_layers[key] = fut.result()
+        else:
+            for key, raw, bdir in jobs:
+                self.parsed_layers[key] = parse_gerber(raw, base_dir=bdir)
+
+        # Compute reference board bbox from outline first, else union of all Gerber layers
+        ref_bbox: Optional[Tuple[float, float, float, float]] = None
+        if "outline" in self.parsed_layers and self.parsed_layers["outline"].bbox is not None:
+            ref_bbox = self.parsed_layers["outline"].bbox
+            self.unit = self.parsed_layers["outline"].unit
+        else:
+            for lyr in self.parsed_layers.values():
+                ref_bbox = merge_bbox(ref_bbox, lyr.bbox)
+                if lyr.bbox is not None:
+                    self.unit = lyr.unit
+
+        # Parse all drill files (PTH + NPTH + slots)
+        self.parsed_drills = []
+        for _, draw in self._drill_sources:
+            dlyr = parse_excellon(draw, reference_bbox=ref_bbox)
+            self.parsed_drills.append(dlyr)
+            if ref_bbox is None:
+                ref_bbox = merge_bbox(ref_bbox, dlyr.bbox)
+
+        self.board_bbox = ref_bbox
+        if ref_bbox is not None:
+            self.min_x, self.min_y, self.max_x, self.max_y = ref_bbox
+            self.width = self.max_x - self.min_x
+            self.height = self.max_y - self.min_y
+            if self.height > 0.0:
+                self.scale = self.max_height / self.height
+
+    def get_dimensions(self) -> Union[List[float], str]:
+        """Return board dimensions [width_mm, height_mm] in millimeters."""
+        if self.board_bbox is not None and (self.width > 0.0 or self.height > 0.0):
+            return [self.width, self.height]
+        return "Board Not Rendered"
+
+    def get_files(self) -> Dict[str, str]:
+        return self.files
+
+    def _prepare_output_dir(self, output: Union[str, os.PathLike]) -> str:
+        out = os.fspath(output).rstrip("/\\")
+        if out:
+            os.makedirs(out, exist_ok=True)
+        return out
+
+    def _run_drc(self) -> None:
+        self.drill_diameter_not_tenth_mm = False
+        self.drill_diameter_too_small = False
+        self.annular_ring_error = False
+        self.pad_to_pad_clearance_error = False
+        self.trace_clearance_error = False
+        self.trace_width_error = False
+        self.min_trace_width = 0.127
+        self.min_trace_clearance = 0.127
+        self.min_annular_ring = 0.13
+        self.min_pad_to_pad = 0.2
+        self.min_drill_diameter = 0.3
+
+        for dlyr in self.parsed_drills:
+            for diam in dlyr.drill_diameters_mm:
+                if abs(diam * 10.0 - round(diam * 10.0)) > 1e-4:
+                    self.drill_diameter_not_tenth_mm = True
+                if diam < self.min_drill_diameter - 1e-6:
+                    self.drill_diameter_too_small = True
+
+        for key in ("top_copper", "bottom_copper"):
+            lyr = self.parsed_layers.get(key)
+            if lyr and lyr.min_trace_width_mm is not None:
+                if lyr.min_trace_width_mm < self.min_trace_width - 1e-6:
+                    self.trace_width_error = True
+
+    def _build_side_stack(
+        self,
+        side: str,
+        silk: bool,
+        copper_color: str,
+        mask_color: str = "#969696",
+        silk_color: str = "white",
+        drill_color: str = "black",
+    ) -> Tuple[List[Tuple[Any, str, float]], Optional[Tuple[float, float, float, float]]]:
+        stack: List[Tuple[Any, str, float]] = []
+
+        copper = self.parsed_layers.get(f"{side}_copper")
+        if copper is not None:
+            if self.verbose:
+                print("Etching Copper")
+            stack.append((copper, copper_color, 1.0))
+
+        silk_lyr = self.parsed_layers.get(f"{side}_silk")
+        if silk and silk_lyr is not None:
+            if self.verbose:
+                print("Curing Silk Screen")
+            stack.append((silk_lyr, silk_color, 1.0))
+
+        mask = self.parsed_layers.get(f"{side}_mask")
+        if mask is not None:
+            if self.verbose:
+                print("Applying Solder Mask")
+            stack.append((mask, mask_color, 1.0))
+
+        outline = self.parsed_layers.get("outline")
+        if outline is not None and copper is None and mask is None:
+            stack.insert(0, (outline, copper_color, 1.0))
+
+        if self.parsed_drills:
+            if self.verbose:
+                print("Drilling Holes")
+            for dlyr in self.parsed_drills:
+                if dlyr.op_count > 0:
+                    stack.append((dlyr, drill_color, 1.0))
+
+        bbox = self.board_bbox
+        if bbox is None:
+            for lyr, _, _ in stack:
+                bbox = merge_bbox(bbox, lyr.bbox)
+        return stack, bbox
+
+    def _render_side(
+        self,
+        side: str,
+        output_path: str,
+        silk: bool,
+        board_color: str,
+        copper_color: str,
+        mask_color: str = "#969696",
+        silk_color: str = "white",
+        drill_color: str = "black",
+        mirrored: bool = False,
+    ) -> int:
+        stack, bbox = self._build_side_stack(
+            side,
+            silk=silk,
+            copper_color=copper_color,
+            mask_color=mask_color,
+            silk_color=silk_color,
+            drill_color=drill_color,
+        )
+        return render_layers_svg_file(
+            stack,
+            output_path,
+            bbox=bbox,
+            max_height=self.max_height,
+            background=board_color,
+            mirrored=mirrored,
+        )
+
+    def render(
+        self,
+        output: Union[str, os.PathLike],
+        silk: bool = True,
+        drc: bool = False,
+        board_color: str = "darkgreen",
+        copper_color: str = "green",
+    ) -> None:
+        """Render top.svg and/or bottom.svg into `output` directory."""
         self.silk_bool = silk
         self.drc = drc
         self.board_color = board_color
         self.copper_color = copper_color
 
-        if(drc):
-            # setup drc error bools
-            self.drill_diameter_not_tenth_mm = False
-            self.drill_diameter_too_small = False
-            self.annular_ring_error = False  # TODO
-            self.pad_to_pad_clearance_error = False  # TODO
-            self.trace_clearance_error = False  # TODO
-            self.trace_width_error = False
-            # setup capabilities
-            self.min_trace_width = 0.127
-            self.min_trace_clearance = 0.127
-            self.min_annular_ring = 0.13
-            self.min_pad_to_pad = 0.2
-            self.min_drill_diameter = 0.3
-            # setup drc arrays
-            self.traces = []
-            self.pads = []
-            self.drc_scale = 1
+        if drc:
+            self._run_drc()
 
-        # setup output path
-        self.output_folder = output
-        if(self.output_folder[-1] == '/'):
-            self.output_folder = self.output_folder[:-1]
-        if not os.path.exists(self.output_folder):
-            os.makedirs(self.output_folder)
-        self.output_folder += '/'
+        out_dir = self._prepare_output_dir(output)
 
-        # render top
-        if(self.files['drill'] and self.files['outline'] and self.files['top_copper'] and self.files['top_mask']):
-            if(self.verbose):
-                print('Rendring Top')
-            self.draw_side(side='top', filename='top.svg')
+        has_top = any(
+            k in self.parsed_layers for k in ("top_copper", "top_mask", "top_silk")
+        )
+        has_bottom = any(
+            k in self.parsed_layers for k in ("bottom_copper", "bottom_mask", "bottom_silk")
+        )
+        do_top = has_top or (not has_bottom and ("outline" in self.parsed_layers or bool(self.parsed_drills)))
+
+        if do_top and has_bottom and _native is not None and not self.verbose:
+            ex = _get_executor()
+            ft = ex.submit(
+                self._render_side,
+                "top",
+                os.path.join(out_dir, "top.svg"),
+                silk,
+                board_color,
+                copper_color,
+            )
+            fb = ex.submit(
+                self._render_side,
+                "bottom",
+                os.path.join(out_dir, "bottom.svg"),
+                silk,
+                board_color,
+                copper_color,
+            )
+            ft.result()
+            fb.result()
         else:
-            print('No Top Files')
+            if do_top:
+                if self.verbose:
+                    print("Rendering Top")
+                self._render_side(
+                    "top",
+                    os.path.join(out_dir, "top.svg"),
+                    silk=silk,
+                    board_color=board_color,
+                    copper_color=copper_color,
+                )
+            elif self.verbose:
+                print("No Top Files")
 
-        # render bottom
-        if(self.files['drill'] and self.files['outline'] and self.files['bottom_copper'] and self.files['bottom_mask']):
-            if(self.verbose):
-                print('Rendering Bottom')
-            self.draw_side(side='bottom', filename='bottom.svg')
-        elif(self.verbose):
-            print('No Bottom Files')
+            if has_bottom:
+                if self.verbose:
+                    print("Rendering Bottom")
+                self._render_side(
+                    "bottom",
+                    os.path.join(out_dir, "bottom.svg"),
+                    silk=silk,
+                    board_color=board_color,
+                    copper_color=copper_color,
+                )
+            elif self.verbose:
+                print("No Bottom Files")
 
-        # print drc results
-        if(self.drc):
-            print('\nDesign Rules Check Results:')
-            print('Drill diameter not tenth of mm:' +
-                  str(self.drill_diameter_not_tenth_mm))
-            print('Drill diameter below minimum:' +
-                  str(self.drill_diameter_too_small))
-            # print('Annular ring too small:'+str(self.annular_ring_error))
-            # print('Pad to pad clearance too small:' +
-            #       str(self.pad_to_pad_clearance_error))
-            # print('Trace to trace clearance too small:' +
-            #       str(self.trace_clearance_error))
-            print('Trace width too small:'+str(self.trace_width_error))
+        if self.drc:
+            print("\nDesign Rules Check Results:")
+            print("Drill diameter not tenth of mm:" + str(self.drill_diameter_not_tenth_mm))
+            print("Drill diameter below minimum:" + str(self.drill_diameter_too_small))
+            print("Trace width too small:" + str(self.trace_width_error))
 
-    def render_copper(self, output, board_color='black', copper_color='white'):
+    def render_copper(
+        self,
+        output: Union[str, os.PathLike],
+        board_color: str = "black",
+        copper_color: str = "white",
+    ) -> None:
+        """Render copper-only top.svg and/or bottom.svg."""
         self.board_color = board_color
         self.copper_color = copper_color
         self.drc = False
+        out_dir = self._prepare_output_dir(output)
 
-        # setup output path
-        self.output_folder = output
-        if(self.output_folder[-1] == '/'):
-            self.output_folder = self.output_folder[:-1]
-        if not os.path.exists(self.output_folder):
-            os.makedirs(self.output_folder)
-        self.output_folder += '/'
+        top_lyr = self.parsed_layers.get("top_copper")
+        bot_lyr = self.parsed_layers.get("bottom_copper")
+        if top_lyr is not None and bot_lyr is not None and _native is not None and not self.verbose:
+            ex = _get_executor()
+            ft = ex.submit(
+                render_layers_svg_file,
+                [(top_lyr, copper_color, 1.0)],
+                os.path.join(out_dir, "top.svg"),
+                self.board_bbox or top_lyr.bbox,
+                self.max_height,
+                board_color,
+            )
+            fb = ex.submit(
+                render_layers_svg_file,
+                [(bot_lyr, copper_color, 1.0)],
+                os.path.join(out_dir, "bottom.svg"),
+                self.board_bbox or bot_lyr.bbox,
+                self.max_height,
+                board_color,
+            )
+            ft.result()
+            fb.result()
+            return
 
-        self.copper_bool = True
+        for side, lyr in (("top", top_lyr), ("bottom", bot_lyr)):
+            if lyr is not None:
+                if self.verbose:
+                    print(f"Rendering {side.title()}")
+                render_layers_svg_file(
+                    [(lyr, copper_color, 1.0)],
+                    os.path.join(out_dir, f"{side}.svg"),
+                    bbox=self.board_bbox or lyr.bbox,
+                    max_height=self.max_height,
+                    background=board_color,
+                )
+            elif self.verbose:
+                print(f"No {side.title()} Files")
 
-        if(not self.width):
-            self.set_dimensions()
-            self.scale = self.max_height/self.height
-
-        # render top
-        if(self.files['outline'] and self.files['top_copper']):
-            if(self.verbose):
-                print('Rendring Top')
-            # initialize svg
-            self.drawing = svgwrite.Drawing(
-                filename=self.output_folder+'top.svg', size=(self.width*self.scale, self.height*self.scale), debug=False)
-            # draw background rectangle
-            self.drawing.add(self.drawing.rect(insert=(0, 0), size=(
-                str(self.width*self.scale), str(self.height*self.scale)), fill=self.board_color))
-            self.draw_svg(layer='top_copper', color=self.copper_color)
-            self.drawing.save()
-        else:
-            print('No Top Files')
-
-        # render bottom
-        if(self.files['outline'] and self.files['bottom_copper']):
-            if(self.verbose):
-                print('Rendering Bottom')
-            # initialize svg
-            self.drawing = svgwrite.Drawing(
-                filename=self.output_folder+'bottom.svg', size=(self.width*self.scale, self.height*self.scale), debug=False)
-            # draw background rectangle
-            self.drawing.add(self.drawing.rect(insert=(0, 0), size=(
-                str(self.width*self.scale), str(self.height*self.scale)), fill=self.board_color))
-            self.draw_svg(layer='bottom_copper', color=self.copper_color)
-            self.drawing.save()
-        elif(self.verbose):
-            print('No Bottom Files')
-
-    def draw_side(self, side, filename):
-        self.copper_bool = False
-
-        if(not self.width):
-            self.set_dimensions()
-            self.scale = self.max_height/self.height
-
-        # initialize svg
-        self.drawing = svgwrite.Drawing(
-            filename=self.output_folder+filename, size=(self.width*self.scale, self.height*self.scale), debug=False)
-
-        # draw background rectangle
-        self.drawing.add(self.drawing.rect(insert=(0, 0), size=(
-            str(self.width*self.scale), str(self.height*self.scale)), fill=self.board_color))
-        #  fill='#f0e6aa'
-
-        # if(self.verbose):
-        #     print('Milling Outline')
-        # self.init_file('outline')
-        # self.draw_macros(file=self.files['outline'],
-        #                  color=self.board_color)
-
-        # draw copper layer
-        if(self.verbose):
-            print('Etching Copper')
-        self.copper_bool = True
-        self.clear_color = self.board_color
-        self.draw_svg(side+'_copper', self.copper_color)
-        self.copper_bool = False
-
-        if(self.files[side+'_silk'] and self.silk_bool):
-            # draw silk screen
-            if(self.verbose):
-                print('Curing Silk Screen')
-            self.draw_svg(side+'_silk', 'white')
-
-        # draw solder mask
-        if(self.verbose):
-            print('Applying Solder Mask')
-        self.draw_svg(side+'_mask', '#969696')
-
-        # draw drill holes
-        if(self.verbose):
-            print('Drilling Holes')
-        self.drill_holes()
-
-        self.drawing.save()
-
-    def draw_svg(self, layer, color):
-        self.init_file(layer)
-        self.draw_macros(file=self.files[layer], color=color)
-
-    def render_pdf(self, output, layer='top_copper', color='white', scale_compensation=0.0, full_page=False, mirrored=False, offset=(0, 0)):
+    def render_pdf(
+        self,
+        output: Union[str, os.PathLike],
+        layer: str = "top_copper",
+        color: str = "white",
+        scale_compensation: Union[float, Tuple[float, float]] = 0.0,
+        full_page: bool = False,
+        mirrored: bool = False,
+        offset: Tuple[float, float] = (0, 0),
+    ) -> str:
+        """Render a single board layer to a 1:1 physical-scale vector PDF."""
         self.drc = False
-        # setup output path
-        self.output_folder = output
-        if(self.output_folder[-1] == '/'):
-            self.output_folder = self.output_folder[:-1]
-        if not os.path.exists(self.output_folder):
-            os.makedirs(self.output_folder)
-        self.output_folder += '/'
-
-        if(not self.width):
-            self.set_dimensions()
-
-        self.scale = 3.543307 if self.unit == 'mm' else 90
-
-        # initialize svg
-        self.drawing = svgwrite.Drawing(
-            filename=self.output_folder+layer+'.svg', size=(self.width*self.scale+offset[0], self.height*self.scale+offset[1]), debug=False)
-
-        # draw background rectangle
-        self.drawing.add(self.drawing.rect(insert=(0, 0), size=(
-            str(self.width*self.scale), str(self.height*self.scale+5)), fill='black' if color == 'white' else 'white'))
-
-        # draw layer
-        self.init_file(layer)
-        self.clear_color = 'black' if color == 'white' else 'white'
-        self.draw_macros(file=self.files[layer],
-                         color=color)
-
-        self.drawing.save()
-
-        # convert svg drawing to pdf
-        drawing = svg2rlg(self.output_folder+layer+".svg")
-        if(mirrored):
-            drawing.scale(-1, 1)
-            drawing.translate(-self.width*self.scale *
-                              (1+scale_compensation[0])-offset[0]*2, 0)
-        # drawing.rotate(-90)
-        drawing.translate(offset[0], 0)
-        drawing.scale(1+scale_compensation[0], 1+scale_compensation[1])
-        drawing.translate(0, -offset[1])
-        d = graphics.shapes.Drawing(self.width*self.scale*(
-            1+scale_compensation[0])+offset[0], self.height*self.scale*(1+scale_compensation[1])+offset[1])
-        d.add(drawing)
-        renderPDF.drawToFile(d, self.output_folder +
-                             layer+".pdf", autoSize=int(not full_page))
-        os.remove(self.output_folder+layer+".svg")
-
-    def draw_macros(self, file, color, fill='none'):
-        self.last_x = -1
-        self.last_y = -1
-        if(len(self.aperture_locs) > 0 and file.find('X') < self.aperture_locs[0][1] and file.find('X') != -1):
-            self.draw_section(file[:self.aperture_locs[0][1]], False, color)
-        for macro in self.aperture_locs:
-            if(file == self.files['outline']):
-                self.polygon_fill(file[macro[1]:macro[2]], color)
-            else:
-                self.draw_section(file[macro[1]:macro[2]], macro[0], color)
-
-    def draw_section(self, g_code, a_id, color):
-        if(a_id):
-            radius = float(self.apertures[a_id][1])
-            shape = self.apertures[a_id][0]
-        g_loc = 0
-        x_loc = 0
-        x = self.last_x
-        y = self.last_y
-        self.fill_polarity = 1  # dark
-        # find all coords and draw path
-        path = ''
-
-        g_loc = g_code.find('G')
-
-        # get fill polarity
-        if(g_code.find('LPC*%') < g_loc and g_code.find('LPC*%') != -1):
-            self.fill_polarity = 0
-
-        # case where no g code is present for first move
-        x_loc = g_code.find('X')
-        if(x_loc < g_loc or g_loc == -1):
-            g_code = 'G01*' + g_code[x_loc:]
-            g_loc = 0
-
-        while(True):
-            if(g_loc == -1):
-                break
-            code = g_code[g_loc:g_loc+3]
-
-            if(code == 'G37'):
-                code = 'G01'
-
-            if(code == 'G36'):
-                next_code = g_code.find('G37', g_loc)
-                self.polygon_fill(
-                    g_code[g_loc:next_code], color)
-                g_loc = next_code
-            else:
-                next_code = g_code.find('G', g_loc+1)
-                x_loc = g_code.find('X', g_loc+1)
-                while((x_loc < next_code and x_loc != -1) or (next_code == -1 and x_loc != -1)):
-                    y_loc = g_code.find('Y', x_loc)
-                    if(code == 'G01'):
-                        d_code = g_code[g_code.find(
-                            'D', x_loc):g_code.find('D', x_loc)+3]
-
-                        if(d_code == 'D01' and path == '' and x != -1):
-                            path += 'M' + x + ',' + y
-
-                        x = str(
-                            ((abs(float(g_code[x_loc+1:y_loc]))/self.x_decimals)-self.min_x)*self.scale)
-                        y = str(
-                            ((abs(float(g_code[y_loc+1:g_code.find('D', y_loc)]))/self.y_decimals)-self.min_y)*self.scale)
-
-                        if(d_code == 'D02' or path == ''):
-                            path += 'M' + x + ',' + y
-                            if(g_code.find('D01', y_loc, g_code.find('D02', g_code.find('D', x_loc)+3)) != -1 and shape == 'C'):
-                                self.drawing.add(self.drawing.circle(
-                                    center=(x, y), r=radius, fill=color))
-                        elif (d_code == 'D01'):
-                            path += 'L' + x + ',' + y
-                            if(self.drc and self.copper_bool and self.last_x != -1):
-                                self.drc_check(
-                                    'trace', radius, [self.last_x, self.last_y], [x, y])
-
-                        if(d_code == 'D01' or d_code == 'D03'):
-                            if(shape == 'C'):
-                                self.drawing.add(self.drawing.circle(
-                                    center=(x, y), r=radius, fill=color))
-                            elif(shape == 'O'):
-                                self.drawing.add(self.drawing.ellipse(center=(x, y), r=(str(float(
-                                    self.apertures[a_id][1])/2), str(float(self.apertures[a_id][2])/2)), fill=color))
-                            elif(shape == 'R'):
-                                width = float(self.apertures[a_id][1])
-                                height = float(self.apertures[a_id][2])
-                                self.drawing.add(self.drawing.rect(insert=(str(float(
-                                    x)-width/2), str(float(y)-height/2)), size=(str(width), str(height)), fill=color))
-                            # else:
-                            #     print(shape)
-                    elif(code == 'G02' or code == 'G03'):
-                        if(code == 'G02'):
-                            sweep_flag = '0'
-                        else:
-                            sweep_flag = '1'
-                        path += self.draw_arc(
-                            g_code[x_loc-3:g_code.find('*', x_loc)], sweep_flag, start_pos=(x, y))
-                    # else:
-                        # print(code)
-                    x_loc = g_code.find('X', x_loc+1)
-                if(g_code.find('LPC*%', g_loc) < next_code and g_code.find('LPC*%', g_loc) != -1):
-                    self.fill_polarity = 0
-                if(g_code.find('LPD*%', g_loc) < next_code and g_code.find('LPD*%', g_loc) > g_code.find('LPC*%', g_loc) and g_code.find('LPC*%', g_loc) != -1):
-                    self.fill_polarity = 1
-                g_loc = next_code
-        self.last_x = x
-        self.last_y = y
-        if(path):
-            self.drawing.add(self.drawing.path(
-                d=path, stroke=color, stroke_width=radius*2, fill='none'))
-
-    def drc_check(self, p_type, radius, start_pos, end_pos):
-        radius /= self.scale/self.drc_scale
-        # start_pos[0] = float(start_pos[0]) / self.scale/self.drc_scale
-        # start_pos[1] = float(start_pos[1]) / self.scale/self.drc_scale
-        # end_pos[0] = float(end_pos[0]) / self.scale/self.drc_scale
-        # end_pos[1] = float(end_pos[1]) / self.scale/self.drc_scale
-        if(p_type == 'trace'):
-            # width check
-            if(radius*2 < self.min_trace_width):
-                self.trace_width_error = True
-
-            # clearance check
-            # if(end_pos[0] != start_pos[0]):
-            #     new_trace_slope = (end_pos[1]-start_pos[1]) / \
-            #         (end_pos[0]-start_pos[0])
-            # else:
-            #     new_trace_slope = 9999999999
-
-            # if(new_trace_slope == 0):
-            #     new_trace_slope = 0.00000000001
-            # # find points of bounding lines
-            # start_endpoints = self.find_endpoints(
-            #     start_pos, radius+self.min_trace_clearance, -1/new_trace_slope)
-            # end_endpoints = self.find_endpoints(
-            #     end_pos, radius+self.min_trace_clearance, -1/new_trace_slope)
-            # new_trace_left_bound = [start_endpoints[0], end_endpoints[0]]
-            # new_trace_right_bound = [start_endpoints[0], end_endpoints[0]]
-            # self.drawing.add(self.drawing.circle(
-            #                         center=(new_trace_left_bound[1][0]*self.scale*self.drc_scale, new_trace_left_bound[1][1]*self.scale*self.drc_scale), r=1.0, fill='red'))
-            # self.drawing.add(self.drawing.line(
-            #     start=(new_trace_left_bound[0][0]*self.scale*self.drc_scale, new_trace_left_bound[0][1]*self.scale*self.drc_scale), end=(new_trace_left_bound[1][0]*self.scale*self.drc_scale, new_trace_left_bound[1][1]*self.scale*self.drc_scale), stroke='red'))
-            # clearance check
-            # for trace in self.traces:
-            #     existing_trace_left_bound = [[trace[1][0]-trace[0], trace[1][1]-trace[0]], [trace[2][0]-trace[0], trace[2][1]-trace[0]]]
-            #     existing_trace_right_bound = [[trace[1][0]+trace[0], trace[1][1]+trace[0]], [trace[2][0]+trace[0], trace[2][1]+trace[0]]]
-            # self.traces.append([radius, start_pos, end_pos])
-
-    def find_endpoints(self, start_pos, distance, slope):
-        x1 = start_pos[0]
-        y1 = start_pos[1]
-
-        c = 1/math.sqrt(1+pow(slope, 2))
-        s = slope/math.sqrt(1+pow(slope, 2))
-
-        left_point = [x1 - distance * c, y1 - distance * s]
-        right_point = [x1 + distance * c, y1 + distance * s]
-
-        return [left_point, right_point]
-
-    def draw_arc(self, g_code, sweep_flag, start_pos, multiquadrant_bool=True):
-        y_loc = g_code.find('Y')
-        i_loc = g_code.find('I')
-        d_loc = g_code.find('D')
-        x = ((abs(float(g_code[4:y_loc])) /
-              self.x_decimals)-self.min_x)*self.scale
-        i = 0
-        j = 0
-
-        if(g_code.find('J') != -1):
-            j = float(g_code[g_code.find('J')+1:d_loc]) / \
-                self.y_decimals*self.scale
-            d_loc = g_code.find('J')
-
-        if(i_loc != -1):
-            y = ((abs(float(g_code[y_loc+1:i_loc])) /
-                  self.y_decimals)-self.min_y)*self.scale
-            i = float(g_code[g_code.find('I')+1:d_loc]) / \
-                self.x_decimals*self.scale
-        else:
-            y = ((abs(float(g_code[y_loc+1:d_loc])) /
-                  self.y_decimals)-self.min_y)*self.scale
-
-        center = (float(start_pos[0])+i, float(start_pos[1])+j)
-
-        start_angle = self.find_angle(start_pos, center)
-        end_angle = self.find_angle((x, y), center)
-        if(sweep_flag == '0'):
-            angle = (start_angle-end_angle)
-        else:
-            angle = (end_angle-start_angle)
-
-        if(not multiquadrant_bool and angle > 0.5):
-            if(sweep_flag == '0'):
-                angle = (end_angle-start_angle)
-            else:
-                angle = (start_angle-end_angle)
-
-        if((angle) >= 1):
-            large_arc_flag = 1
-        else:
-            large_arc_flag = 0
-
-        radius = math.sqrt(i**2 + j**2)
-
-        return('A '+str(radius)+' '+str(radius) +
-               ' 0 '+str(large_arc_flag) + ' ' + sweep_flag + ' ' + str(x) + ' ' + str(y))
-
-    def find_angle(self, pos, center):
-        y = float(pos[1]) - float(center[1])
-        x = float(pos[0]) - float(center[0])
-        angle = math.atan2(y, x)
-        angle /= math.pi
-        if(angle < 0):
-            angle += 2
-        return angle
-
-    def polygon_fill(self, g_code, color):
-        g_loc = 0
-        x_loc = 0
-        # find all coords and draw path
-        path = ''
-
-        g_loc = g_code.find('G')
-        # case where no g code is present for first move
-        x_loc = g_code.find('X')
-        if(x_loc < g_loc or g_loc == -1):
-            g_code = 'G01*' + g_code[x_loc:]
-            g_loc = 0
-        while(True):
-            if(g_loc == -1):
-                break
-            code = g_code[g_loc:g_loc+3]
-            if(code == 'G36'):
-                code = 'G01'
-            next_code = g_code.find('G', g_loc+1)
-            x_loc = g_code.find('X', g_loc+1)
-            while((x_loc < next_code and x_loc != -1) or (next_code == -1 and x_loc != -1)):
-                y_loc = g_code.find('Y', x_loc)
-                if(code == 'G01'):
-                    x = str(((abs(float(g_code[x_loc+1:y_loc]
-                                        ))/self.x_decimals)-self.min_x)*self.scale)
-                    y = str(
-                        ((abs(float(g_code[y_loc+1:g_code.find('D', y_loc)]))/self.y_decimals)-self.min_y)*self.scale)
-                    if(g_code[g_code.find('D', x_loc):g_code.find('D', x_loc)+3] == 'D02' or path == ''):
-                        path += 'M' + x + ',' + str(float(y))
-                    elif (g_code[g_code.find('D', x_loc):g_code.find('D', x_loc)+3] == 'D01'):
-                        path += 'L' + x + ',' + str(float(y))
-
-                elif(code == 'G02' or code == 'G03'):
-                    if(code == 'G02'):
-                        sweep_flag = '0'
-                    else:
-                        sweep_flag = '1'
-                    path += self.draw_arc(
-                        g_code[x_loc-3:g_code.find('*', x_loc)], sweep_flag, start_pos=(x, y))
-
-                x_loc = g_code.find('X', x_loc+1)
-            g_loc = next_code
-        path += ' Z'
-
-        if(self.fill_polarity):
-            self.drawing.add(self.drawing.path(
-                d=path, stroke='none', fill=color))
-        else:
-            self.drawing.add(self.drawing.path(
-                d=path, stroke='none', fill=self.clear_color))
-
-    def drill_holes(self):
-        self.trailing_zeros = -1
-        self.get_drill_decimals()
-        self.get_drill_tools()
-        file = self.files['drill'][self.drill_header_end:]
-        self.get_drill_locs(file)
-
-        for tool in self.drill_tools:
-            diameter = tool['diameter']
-            # draw all holes for current tool
-
-            section = file[tool['start']:tool['end']]
-            curr_x = section.find('X')
-            curr_y = section.find('Y', curr_x)
-
-            # find and draw circles at hole coords
-            while(curr_x != -1):
-                y_len = 1
-                while(str.isnumeric(section[curr_y+1+y_len]) or section[curr_y+1+y_len] == '.' or section[curr_y+1+y_len] == '-'):
-                    y_len += 1
-                if(self.trailing_zeros == -1):
-                    hole_x = (abs(float(section
-                                        [curr_x+1:curr_y])))/(self.drill_decimals if (section[curr_x+1:curr_y]).find('.') == -1 else 1)
-                    hole_y = (abs(float(section
-                                        [curr_y+1: curr_y+1+y_len])))/(self.drill_decimals if (section[curr_y+1: curr_y+1+y_len]).find('.') == -1 else 1)
-                else:
-                    if ((section[curr_x+1:curr_y]).find('.') == -1):
-                        hole_x = (abs(float(section[curr_x+1:curr_y-self.trailing_zeros] +
-                                            '.'+section[curr_y-self.trailing_zeros:curr_y])))
-                    if ((section[curr_y+1: curr_y+1+y_len]).find('.') == -1):
-                        hole_y = (abs(float(section
-                                            [curr_y+1: curr_y+1+y_len-self.trailing_zeros]+'.'+section
-                                            [curr_y+1+y_len-self.trailing_zeros: curr_y+1+y_len])))
-
-                self.drawing.add(self.drawing.circle(center=(str(hole_x*self.drill_scale-self.min_x*self.scale), str(hole_y*self.drill_scale-self.min_y*self.scale)),
-                                                     r=str((diameter/2)*self.drill_scale), fill='black'))
-                curr_x = section.find('X', curr_y)
-                curr_y = section.find('Y', curr_x)
-
-    def get_drill_decimals(self):
-        file = self.files['drill']
-        self.drill_scale = self.scale
-        index = file.find('METRIC')
-        if(index != -1):
-            initial = file.find('.', index)+1
-            i = initial
-            if(i < file.find('T', index) and i < file.find(';', index)):
-                while(file[i] == '0'):
-                    i += 1
-
-                self.drill_decimals = pow(10, int(i-initial))
-            else:
-                self.drill_decimals = 1000
-            if(self.unit == 'in'):
-                self.drill_scale = self.scale / 25.4
-        elif(file.find('INCH') != -1):
-            index = file.find('INCH')
-            initial = file.find('.', index)+1
-            i = initial
-            if(i < file.find('T', index) and i < file.find(';', index)):
-                while(file[i] == '0'):
-                    i += 1
-
-                self.drill_decimals = pow(10, int(i-initial))
-            else:
-                self.drill_decimals = 10000
-            if(self.unit == 'mm'):
-                self.drill_scale = self.scale * 25.4
-        else:
-            self.drill_decimals = 1000
-
-    def get_drill_tools(self):
-        metric_drill_bool = True
-        self.drill_tools = []
-        file = self.files['drill']
-        tool_start = file.find('METRIC')+7
-        if(tool_start == 6):
-            tool_start = file.find('INCH')+5
-            metric_drill_bool = False
-        self.drill_header_end = file.find('%', tool_start)
-        file = file[tool_start:self.drill_header_end]
-        file = self.remove_comments(file)
-
-        index = -2
-        next_index = -2
-        while(index != -1):
-            curr_tool = {}
-
-            if(next_index != -2):
-                index = next_index
-            else:
-                index = file.find('T', index+2)
-                if(file[index+1] == 'Z'):
-                    index = file.find('T', index+2)
-
-            if(index == -1):
-                break
-
-            # set tool id and next tool id
-            c_index = file.find('C', index)
-            curr_tool['name'] = file[index:c_index]
-            next_index = file.find('T', c_index)
-            curr_tool['next'] = file[next_index:file.find('C', next_index)]
-
-            # get diameter
-            curr_tool['diameter'] = float(file[c_index+1:next_index])
-
-            if(self.drc and not self.drill_diameter_not_tenth_mm):
-                diam = curr_tool['diameter']
-                if(not metric_drill_bool):
-                    diam *= 25.4
-                if(math.floor(diam*10) != diam*10):
-                    self.drill_diameter_not_tenth_mm = True
-
-            if(self.drc and not self.drill_diameter_too_small):
-                diam = curr_tool['diameter']
-                if(not metric_drill_bool):
-                    diam *= 25.4
-                if(diam < self.min_drill_diameter):
-                    self.drill_diameter_too_small = True
-
-            self.drill_tools.append(curr_tool)
-
-    def get_drill_locs(self, file):
-        for tool in self.drill_tools:
-            start_index = file.find(tool['name'])
-            end_index = file.find('T', start_index+1)
-            if(end_index == -1):
-                end_index = file.find('M', start_index)
-            tool['start'] = int(start_index)
-            tool['end'] = int(end_index)
-
-    def remove_comments(self, file):
-        start_index = file.find(';')
-
-        while(start_index != -1):
-            end_index = file.find('\n', start_index)
-            if(file.find('\r', start_index) < end_index and file.find('\r', start_index) != -1):
-                end_index = file.find('\r', start_index)
-            file = file[:start_index]+file[end_index:]
-            start_index = file.find(';')
-        return file
-
-    def find_all_groups(self, file, start, end):
-        arr = []
-        index = file.find(start)
-        while(index != -1):
-            end_pos = file.find(end, index)
-            arr.append((index, end_pos))
-            index = file.find(start, end_pos)
-        return arr
-
-    def store_apertures(self, filename):
-        # [[id,type, radius, additional rect dimention]]
-        file = self.files[filename]
-        self.apertures = {}
-        index = file.find('ADD')
-        a_id = False
-        while(index != -1):
-            profile = []
-            id_end = file.find(',', index)-1
-            a_id = file[index+3:id_end]
-            # store macro type
-            profile.append(file[id_end])
-            # single dimension
-            if(file.find('X', index, file.find('*', index)) == -1):
-                profile.append(str(float(file[file.find(
-                    ',', index)+1: file.find('*', index)])/2 * self.scale))
-            # two dimensions
-            elif(file.find('X', file.find('X', index)+1, file.find('*', index)) == -1):
-                profile.append(str(float(file[file.find(
-                    ',', index)+1: file.find('X', index)]) * self.scale))
-                profile.append(str(float(file[file.find(
-                    'X', index)+1: file.find('*', index)]) * self.scale))
-            # three dimensions
-            else:
-                profile.append(str(float(file[file.find(
-                    ',', index)+1: file.find('X', index)]) * self.scale))
-                profile.append(str(float(file[file.find(
-                    'X', index)+1: file.find('X', file.find(
-                        'X', index)+1)]) * self.scale))
-                profile.append(str(float(file[file.find(
-                    'X', file.find('X', index)+1)+1: file.find('*', index)]) * self.scale))
-            self.apertures[a_id] = (profile)
-            index = file.find('ADD', index+1)
-        if(a_id):
-            self.files[filename] = file[file.find(
-                '%', file.find('ADD'+a_id))+1:]
-
-    def find_aperture_locations(self, file):
-        self.aperture_locs = []
-        for aperture in self.apertures.keys():
-            locs = [j.start()
-                    for j in re.finditer('(?=D'+str(aperture)+'\*)', file)]
-            for i in locs:
-                self.aperture_locs.append((aperture, i))
-        self.aperture_locs.sort(key=self.aperture_sort)
-        self.find_macro_endings(file)
-
-    def aperture_sort(self, e):
-        return e[1]
-
-    def find_macro_endings(self, file):
-        for i in range(len(self.aperture_locs)):
-            start_pos = self.aperture_locs[i][1]
-            if(i == len(self.aperture_locs)-1):
-                end_pos = len(file)
-            else:
-                end_pos = self.aperture_locs[i+1][1]
-            self.aperture_locs[i] += (end_pos,)
-
-    def select_aperture(self, file, id, ref_index):
-        aperture_index = file.find('G01' + id, ref_index + 8)
-        next_index = file.find('D', aperture_index+1)
-
-        while(next_index != -1 and (file[file.find('D', next_index): file.find('D', next_index)+3] == 'D01', file[file.find('D', next_index): file.find('D', next_index)+3] == 'D02', file[file.find('D', next_index): file.find('D', next_index)+3] == 'D03')):
-            next_index = file.find('D', next_index+3)
-        if(next_index == -1):
-            next_index = file.find('M02')
-
-        return (aperture_index, next_index)
-
-    def set_decimal_places(self, file):
-        index = file.find('FSLAX')
-        self.x_decimals = int(file[index+6:index+7])
-        self.y_decimals = int(file[index+9:index+10])
-        self.x_decimals = pow(10, int(self.x_decimals))
-        self.y_decimals = pow(10, int(self.y_decimals))
-
-    def set_dimensions(self):
-        file = self.files['outline']
-        self.set_decimal_places(file)
-        self.width = 0
-        self.height = 0
-        self.min_x = 9999999
-        self.min_y = 9999999
-        pointer = file.find('D10')
-        pointer = file.find('X', pointer)
-        while(pointer != -1):
-            y = file.find('Y', pointer+1)
-            temp = abs(float(
-                file[pointer+1: y]))/self.x_decimals
-            if(temp > self.width):
-                self.width = temp
-            if(temp < self.min_x):
-                self.min_x = temp
-
-            pointer = file.find(
-                'D', y+1)
-            if(file[y+1:pointer].find('I') != -1):
-                pointer = file.find('I', y+1, pointer)
-            if(file[y+1:pointer].find('J') != -1):
-                pointer = file.find('J', y+1, pointer)
-            temp = file[y+1: pointer]
-            temp = abs(float(temp))/self.y_decimals
-            if(temp > self.height):
-                self.height = temp
-            if(temp < self.min_y):
-                self.min_y = temp
-            pointer = file.find('X', pointer)
-        self.width -= self.min_x
-        self.height -= self.min_y
-        self.unit = 'mm'
-        if(file.find('MOIN') != -1):
-            self.unit = 'in'
-            if(self.drc):
-                self.drc_scale = 25.4
-
-        if(self.verbose):
-            print('Board Dimensions: ' + str(round(self.width, 2)) +
-                  ' x ' + str(round(self.height, 2)) + ' ' + str(self.unit))
-
-    def get_dimensions(self):
-        if(self.width):
-            if(self.unit == 'in'):
-                return [self.width*25.4, self.height*25.4]
-            return [self.width, self.height]
-        else:
-            return 'Board Not Rendered'
-
-    def get_files(self):
-        return self.files
-
-    def infer_filetype(self, file, filename):
-        upper_file = file.upper()
-        if('PROFILE' in filename[:-4].upper() or 'OUTLINE' in filename[:-4].upper()):
-            self.files['outline'] = file
-        elif('DRILL' in filename[:-4].upper() or 'DRILL' in filename[:-4].upper()):
-            self.files['drill'] = file
-        elif('TOP' in filename[:-4].upper() or upper_file.find('TOP') != -1):
-            if('COPPER' in filename[:-4].upper() or upper_file.find('COPPER') != -1):
-                self.files['top_copper'] = file
-            elif('MASK' in filename[:-4].upper() or upper_file.find('MASK') != -1):
-                self.files['top_mask'] = file
-            elif('LEGEND' in filename[:-4].upper() or 'SILK' in filename[:-4].upper() or upper_file.find('LEGEND') != -1 or upper_file.find('SILK') != -1):
-                self.files['top_silk'] = file
-        elif('BOT' in filename[:-4].upper() or upper_file.find('BOT') != -1):
-            if('COPPER' in filename[:-4].upper() or upper_file.find('COPPER') != -1):
-                self.files['bottom_copper'] = file
-            elif('MASK' in filename[:-4].upper() or upper_file.find('MASK') != -1):
-                self.files['bottom_mask'] = file
-            elif('LEGEND' in filename[:-4].upper() or 'SILK' in filename[:-4].upper() or upper_file.find('LEGEND') != -1 or upper_file.find('SILK') != -1):
-                self.files['bottom_silk'] = file
-
-    def identify_files(self):
-        unidentified_files = 0
-        subfolder = ''
-
-        self.files = {}
-        self.files['drill'] = ''
-        self.files['outline'] = ''
-        self.files['top_copper'] = ''
-        self.files['top_mask'] = ''
-        self.files['top_silk'] = ''
-        self.files['bottom_copper'] = ''
-        self.files['bottom_mask'] = ''
-        self.files['bottom_silk'] = ''
-
-        # RS274X name schemes
-        for root, dirs, files in os.walk(self.temp_path):
-            for filename in files:
-                if(not self.files['drill'] and filename[-3:].upper() == 'DRL' or filename[-3:].upper() == 'XLN'):
-                    self.files['drill'] = open(root+'/'+filename, 'r').read()
-                elif(not self.files['outline'] and (filename[-3:].upper() == 'GKO' or filename[-3:].upper() == 'GM1')):
-                    self.files['outline'] = open(root+'/'+filename, 'r').read()
-                elif(not self.files['top_copper'] and filename[-3:].upper() == 'GTL'):
-                    self.files['top_copper'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(not self.files['top_mask'] and filename[-3:].upper() == 'GTS'):
-                    self.files['top_mask'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(not self.files['top_silk'] and filename[-3:].upper() == 'GTO'):
-                    self.files['top_silk'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(not self.files['bottom_copper'] and filename[-3:].upper() == 'GBL'):
-                    self.files['bottom_copper'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(not self.files['bottom_mask'] and filename[-3:].upper() == 'GBS'):
-                    self.files['bottom_mask'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(not self.files['bottom_silk'] and filename[-3:].upper() == 'GBO'):
-                    self.files['bottom_silk'] = open(
-                        root+'/'+filename, 'r').read()
-                elif(filename[-3:].upper() == 'GBR'):
-                    temp = open(root+'/'+filename, 'r').read()
-                    self.infer_filetype(temp, filename)
-                else:
-                    unidentified_files += 1
-
-        shutil.rmtree(self.temp_path)
-
-        if(self.files['drill'] and self.files['outline'] and self.files['top_copper'] and self.files['top_mask']):
-            if(self.verbose):
-                print('Files Loaded\nUnidentified Files: ' +
-                      str(unidentified_files))
-        else:
-            print('Error identifying files')
-
-    def copy_files(self, file):
-        shutil.rmtree(self.temp_path)
-        shutil.copytree(file, self.temp_path)
-
-    def extract_files(self, file):
-        if(self.verbose):
-            print('Extracting Files')
-        with zipfile.ZipFile(file, 'r') as zipped:
-            zipped.extractall(self.temp_path)
-
-    def open_file(self, filename):
-        return open(self.temp_path+'/'+filename, 'r').read()
-
-    def init_file(self, filename):
-        self.set_decimal_places(self.files[filename])
-        self.store_apertures(filename)
-        self.find_aperture_locations(self.files[filename])
+        out_dir = self._prepare_output_dir(output)
+        lyr = self.parsed_layers.get(layer)
+        if lyr is None:
+            raise ValueError(
+                f"Layer '{layer}' is not present in loaded board. "
+                f"Available layers: {sorted(self.parsed_layers.keys())}"
+            )
+        pdf_path = os.path.join(out_dir, f"{layer}.pdf")
+        return render_layer_pdf(
+            lyr,
+            pdf_path,
+            bbox=self.board_bbox or lyr.bbox,
+            color=color,
+            scale_compensation=scale_compensation,
+            full_page=full_page,
+            mirrored=mirrored,
+            offset=offset,
+        )
