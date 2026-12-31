@@ -15,11 +15,22 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from .components import (
+    Component3D,
+    deduplicate_components,
+    extract_x2_components,
+    infer_components_from_layers,
+    is_bom_filename,
+    is_pnp_filename,
+    parse_bom_csv,
+    parse_pnp,
+)
 from .excellon import parse_excellon
 from .geometry import RenderLayer, merge_bbox
 from .identify import identify_layer, is_excellon_content, is_gerber_content, should_ignore_path
 from .parser import parse_gerber
 from .pdf import render_layer_pdf
+from .render3d import export_board_glb, export_board_obj, render_board_3d
 from .svg import (
     render_layer_svg,
     render_layers_svg,
@@ -129,6 +140,8 @@ class Board:
         file: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
         max_height: float = 500,
         verbose: bool = False,
+        pnp: Optional[Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]]] = None,
+        bom: Optional[Union[str, os.PathLike]] = None,
     ) -> None:
         self.width: float = 0.0
         self.height: float = 0.0
@@ -145,6 +158,9 @@ class Board:
         self._raw_files: Dict[str, bytes] = {k: b"" for k in _CANONICAL_KEYS}
         self._files_cache: Optional[Dict[str, str]] = None
         self._drill_sources: List[Tuple[str, bytes]] = []  # supports multiple PTH + NPTH drill files
+        self._pnp_sources: List[Tuple[str, bytes]] = []    # Pick-and-Place / CPL / POS files
+        self._bom_sources: List[Tuple[str, bytes]] = []    # BOM CSV/TSV files
+        self._components_cache: Optional[List[Component3D]] = None
         self._single_source: Optional[Tuple[str, bytes, Optional[str]]] = None
         self._source_dirs: Dict[str, Optional[str]] = {}
         self.parsed_layers: Dict[str, Any] = {}
@@ -152,6 +168,16 @@ class Board:
         self.board_bbox: Optional[Tuple[float, float, float, float]] = None
 
         self._load_sources(file)
+        if pnp is not None:
+            pnp_paths = [pnp] if isinstance(pnp, (str, os.PathLike)) else list(pnp)
+            for pp in pnp_paths:
+                pstr = os.fspath(pp)
+                with open(pstr, "rb") as f:
+                    self._pnp_sources.append((os.path.basename(pstr), f.read()))
+        if bom is not None:
+            bstr = os.fspath(bom)
+            with open(bstr, "rb") as f:
+                self._bom_sources.append((os.path.basename(bstr), f.read()))
         self._parse_all_layers()
 
     @property
@@ -171,7 +197,18 @@ class Board:
         if isinstance(source, (list, tuple)):
             for item in source:
                 p = os.fspath(item)
-                if os.path.isfile(p) and not should_ignore_path(p):
+                if not os.path.isfile(p):
+                    continue
+                if is_pnp_filename(p) or is_bom_filename(p):
+                    with open(p, "rb") as f:
+                        raw = f.read()
+                    if not _is_binary_bytes(raw):
+                        if is_bom_filename(p):
+                            self._bom_sources.append((os.path.basename(p), raw))
+                        else:
+                            self._pnp_sources.append((os.path.basename(p), raw))
+                    continue
+                if not should_ignore_path(p):
                     with open(p, "rb") as f:
                         raw = f.read()
                     if not _is_binary_bytes(raw):
@@ -191,7 +228,12 @@ class Board:
                         infos = [
                             info
                             for info in zf.infolist()
-                            if not info.is_dir() and not should_ignore_path(info.filename)
+                            if not info.is_dir()
+                            and (
+                                not should_ignore_path(info.filename)
+                                or is_pnp_filename(info.filename)
+                                or is_bom_filename(info.filename)
+                            )
                         ]
                         total_uncomp = sum(info.file_size for info in infos)
                         if _native is not None and len(infos) >= 2 and total_uncomp >= 262144:
@@ -205,7 +247,17 @@ class Board:
                         else:
                             raw_pairs = [(info.filename, zf.read(info)) for info in infos]
                     for fname, raw in raw_pairs:
-                        if not _is_binary_bytes(raw):
+                        if _is_binary_bytes(raw):
+                            continue
+                        if is_bom_filename(fname):
+                            self._bom_sources.append((fname, raw))
+                        elif is_pnp_filename(fname):
+                            head = _sniff_head(raw)
+                            if not is_gerber_content(head) and not is_excellon_content(head):
+                                self._pnp_sources.append((fname, raw))
+                            else:
+                                entries.append((fname, raw, None))
+                        else:
                             entries.append((fname, raw, None))
                 else:
                     # Single Gerber or Excellon file (Issue #3)
@@ -227,14 +279,26 @@ class Board:
                     for fn in sorted(filenames):
                         full = os.path.join(root, fn)
                         rel = os.path.relpath(full, path_str)
-                        if should_ignore_path(rel):
+                        want_pnp = is_pnp_filename(rel)
+                        want_bom = is_bom_filename(rel)
+                        if should_ignore_path(rel) and not (want_pnp or want_bom):
                             continue
                         try:
                             with open(full, "rb") as f:
                                 raw = f.read()
                         except OSError:
                             continue
-                        if not _is_binary_bytes(raw):
+                        if _is_binary_bytes(raw):
+                            continue
+                        if want_bom:
+                            self._bom_sources.append((rel, raw))
+                        elif want_pnp:
+                            head = _sniff_head(raw)
+                            if not is_gerber_content(head) and not is_excellon_content(head):
+                                self._pnp_sources.append((rel, raw))
+                            else:
+                                entries.append((rel, raw, root))
+                        else:
                             entries.append((rel, raw, root))
 
         self._identify_entries(entries)
@@ -617,4 +681,127 @@ class Board:
             full_page=full_page,
             mirrored=mirrored,
             offset=offset,
+        )
+
+    def get_components(self, auto_populate: Union[bool, str] = "auto") -> List[Component3D]:
+        """Return 3D component placements from PnP/CPL/POS files, Gerber X2 %TO.P, or pad inference.
+
+        Priority:
+          1. Explicit/auto-discovered Pick-and-Place / CPL / POS files (merged with BOM if present).
+          2. Gerber X2 `%TO.P` / `%TO.C` component pad attributes embedded in copper/paste layers.
+          3. Optional SMD paste-pad + 2.54mm drill-header auto-inference (when `auto_populate` is True or `"auto"`).
+        """
+        if self._components_cache is not None and auto_populate == "auto":
+            return list(self._components_cache)
+
+        bom_map: Dict[str, Tuple[str, str]] = {}
+        for _, braw in self._bom_sources:
+            bom_map.update(parse_bom_csv(_decode_text_bytes(braw)))
+
+        comps: List[Component3D] = []
+        # 1. PnP / CPL / POS files
+        if self._pnp_sources:
+            for fname, praw in self._pnp_sources:
+                comps.extend(parse_pnp(_decode_text_bytes(praw), filename=fname, bom=bom_map))
+
+        # 2. Gerber X2 %TO.P component attributes
+        if not comps:
+            for role, side in (("top_copper", "top"), ("bottom_copper", "bottom")):
+                raw = self._raw_files.get(role)
+                if raw and (b"%TO.P," in raw or b"%TO.C," in raw):
+                    comps.extend(extract_x2_components(raw, side=side, board_bbox=self.board_bbox))
+
+        # 3. Optional heuristic auto-inference from solder paste + PTH drill arrays (only when auto_populate=True)
+        if not comps and auto_populate is True:
+            comps.extend(infer_components_from_layers(self.parsed_layers, self.parsed_drills, side="top"))
+            comps.extend(infer_components_from_layers(self.parsed_layers, self.parsed_drills, side="bottom"))
+
+        comps = deduplicate_components(comps)
+        if auto_populate == "auto":
+            self._components_cache = comps
+        return list(comps)
+
+    def render_3d(
+        self,
+        output: Optional[Union[str, os.PathLike]] = None,
+        *,
+        width: int = 1400,
+        height: int = 960,
+        view: str = "hero",
+        azimuth: Optional[float] = None,
+        elevation: Optional[float] = None,
+        fov: Optional[float] = None,
+        roll: float = 0.0,
+        zoom: float = 1.0,
+        mask_color: str = "green",
+        finish: str = "enig",
+        silk_color: Optional[str] = None,
+        background: Optional[str] = "studio",
+        board_thickness: float = 1.6,
+        include_components: bool = True,
+        components: Optional[Sequence[Union[Component3D, Dict[str, Any]]]] = None,
+        auto_populate: Union[bool, str] = "auto",
+        texture_res: int = 1600,
+        floor_shadow: bool = True,
+    ) -> bytes:
+        """Render a photorealistic 3D image of the PCB + components (PNG/JPEG, or GLB/OBJ by ext)."""
+        return render_board_3d(
+            self,
+            output_path=output,
+            width=width,
+            height=height,
+            view=view,
+            azimuth=azimuth,
+            elevation=elevation,
+            fov=fov,
+            roll=roll,
+            zoom=zoom,
+            mask_color=mask_color,
+            finish=finish,
+            silk_color=silk_color,
+            background=background,
+            board_thickness=board_thickness,
+            include_components=include_components,
+            components=components,
+            auto_populate=auto_populate,
+            texture_res=texture_res,
+            floor_shadow=floor_shadow,
+        )
+
+    def export_3d(
+        self,
+        output_path: Union[str, os.PathLike],
+        *,
+        mask_color: str = "green",
+        finish: str = "enig",
+        silk_color: Optional[str] = None,
+        board_thickness: float = 1.6,
+        include_components: bool = True,
+        components: Optional[Sequence[Union[Component3D, Dict[str, Any]]]] = None,
+        auto_populate: Union[bool, str] = "auto",
+        texture_res: int = 1200,
+    ) -> bytes:
+        """Export the 3D PCB + components as Binary glTF 2.0 (`.glb`) or Wavefront `.obj` + `.mtl`."""
+        ext = os.path.splitext(os.fspath(output_path))[1].lower()
+        if ext == ".obj":
+            return export_board_obj(
+                self,
+                output_path,
+                board_thickness=board_thickness,
+                include_components=include_components,
+                components=components,
+                auto_populate=auto_populate,
+                finish=finish,
+            )
+        return export_board_glb(
+            self,
+            output_path,
+            mask_color=mask_color,
+            finish=finish,
+            silk_color=silk_color,
+            board_thickness=board_thickness,
+            include_components=include_components,
+            components=components,
+            auto_populate=auto_populate,
+            texture_res=texture_res,
         )
