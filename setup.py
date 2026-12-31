@@ -44,6 +44,7 @@ if os.environ.get("GERBER_RENDERER_PURE_PYTHON", "").lower() not in ("1", "true"
                 "gerber_renderer/_fast_gerber.h",
                 "gerber_renderer/_fast_excellon.h",
                 "gerber_renderer/_fast_svg.h",
+                "gerber_renderer/_fast3d.h",
             ],
             optional=True,
         )

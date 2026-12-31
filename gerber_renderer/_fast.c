@@ -6,6 +6,7 @@
 #include "_fast_gerber.h"
 #include "_fast_excellon.h"
 #include "_fast_svg.h"
+#include "_fast3d.h"
 
 typedef struct {
     PyObject_HEAD
@@ -467,12 +468,226 @@ static PyObject *py_render_layers_svg_file(PyObject *self, PyObject *args, PyObj
     return render_layers_svg_impl(args, kwds, 2);
 }
 
+static PyObject *py_rasterize_layer_mask(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *lyr_obj = NULL;
+    double min_x, min_y, max_x, max_y;
+    int tw, th;
+    if (!PyArg_ParseTuple(args, "Oddddii", &lyr_obj, &min_x, &min_y, &max_x, &max_y, &tw, &th))
+        return NULL;
+    if (tw <= 0 || th <= 0) {
+        PyErr_SetString(PyExc_ValueError, "Texture dimensions must be positive");
+        return NULL;
+    }
+    const FastLayer *L = NULL;
+    if (lyr_obj != Py_None) {
+        if (!PyObject_TypeCheck(lyr_obj, &NativeLayerType)) {
+            PyErr_SetString(PyExc_TypeError, "Expected NativeLayer or None");
+            return NULL;
+        }
+        L = &((NativeLayerObject *)lyr_obj)->layer;
+    }
+    Py_ssize_t nbytes = (Py_ssize_t)tw * (Py_ssize_t)th;
+    PyObject *res = PyBytes_FromStringAndSize(NULL, nbytes);
+    if (!res) return NULL;
+    uint8_t *out = (uint8_t *)PyBytes_AS_STRING(res);
+
+    Py_BEGIN_ALLOW_THREADS
+    rasterize_layer_mask_c(L, min_x, min_y, max_x, max_y, tw, th, out);
+    Py_END_ALLOW_THREADS
+    return res;
+}
+
+static int opt_u8_buf(PyObject *obj, Py_ssize_t expected, Py_buffer *view, int *used, const uint8_t **ptr) {
+    *used = 0;
+    *ptr = NULL;
+    if (obj == Py_None) return 0;
+    if (PyObject_GetBuffer(obj, view, PyBUF_SIMPLE) < 0) return -1;
+    if (view->len < expected) {
+        PyBuffer_Release(view);
+        PyErr_SetString(PyExc_ValueError, "Buffer too small");
+        return -1;
+    }
+    *used = 1;
+    *ptr = (const uint8_t *)view->buf;
+    return 0;
+}
+
+static PyObject *py_bake_pcb_surface(PyObject *self, PyObject *args) {
+    (void)self;
+    int tw, th;
+    PyObject *o_cop, *o_msk, *o_slk, *o_drl, *o_brd, *o_theme, *o_shd;
+    if (!PyArg_ParseTuple(args, "iiOOOOOOO", &tw, &th, &o_cop, &o_msk, &o_slk, &o_drl, &o_brd, &o_theme, &o_shd))
+        return NULL;
+
+    PcbThemeParams tp;
+    if (!PyArg_ParseTuple(o_theme, "fffffffffffffffffffff",
+            &tp.mask_r, &tp.mask_g, &tp.mask_b,
+            &tp.cop_mask_r, &tp.cop_mask_g, &tp.cop_mask_b,
+            &tp.pad_r, &tp.pad_g, &tp.pad_b, &tp.pad_metal, &tp.pad_rough,
+            &tp.silk_r, &tp.silk_g, &tp.silk_b,
+            &tp.fr4_r, &tp.fr4_g, &tp.fr4_b,
+            &tp.min_x, &tp.min_y, &tp.w_mm, &tp.h_mm))
+        return NULL;
+
+    Py_ssize_t npix = (Py_ssize_t)tw * (Py_ssize_t)th;
+    Py_buffer vc, vm, vs, vd, vb, vsh;
+    int uc = 0, um = 0, us = 0, ud = 0, ub = 0, ush = 0;
+    const uint8_t *pc = NULL, *pm = NULL, *ps = NULL, *pd = NULL, *pb = NULL;
+    const ShadowBox *psh = NULL;
+    int nsh = 0;
+
+    if (opt_u8_buf(o_cop, npix, &vc, &uc, &pc) < 0 ||
+        opt_u8_buf(o_msk, npix, &vm, &um, &pm) < 0 ||
+        opt_u8_buf(o_slk, npix, &vs, &us, &ps) < 0 ||
+        opt_u8_buf(o_drl, npix, &vd, &ud, &pd) < 0 ||
+        opt_u8_buf(o_brd, npix, &vb, &ub, &pb) < 0) {
+        goto fail;
+    }
+    if (o_shd != Py_None) {
+        if (PyObject_GetBuffer(o_shd, &vsh, PyBUF_SIMPLE) < 0) goto fail;
+        ush = 1;
+        nsh = (int)(vsh.len / (Py_ssize_t)sizeof(ShadowBox));
+        psh = (const ShadowBox *)vsh.buf;
+    }
+
+    PyObject *alb = PyBytes_FromStringAndSize(NULL, npix * 4);
+    PyObject *mrh = PyBytes_FromStringAndSize(NULL, npix * 4);
+    if (!alb || !mrh) {
+        Py_XDECREF(alb); Py_XDECREF(mrh);
+        goto fail;
+    }
+    uint8_t *out_a = (uint8_t *)PyBytes_AS_STRING(alb);
+    uint8_t *out_m = (uint8_t *)PyBytes_AS_STRING(mrh);
+
+    Py_BEGIN_ALLOW_THREADS
+    bake_pcb_surface_c(tw, th, pc, pm, ps, pd, pb, &tp, psh, nsh, out_a, out_m);
+    Py_END_ALLOW_THREADS
+
+    if (uc) PyBuffer_Release(&vc);
+    if (um) PyBuffer_Release(&vm);
+    if (us) PyBuffer_Release(&vs);
+    if (ud) PyBuffer_Release(&vd);
+    if (ub) PyBuffer_Release(&vb);
+    if (ush) PyBuffer_Release(&vsh);
+    return Py_BuildValue("(NN)", alb, mrh);
+
+fail:
+    if (uc) PyBuffer_Release(&vc);
+    if (um) PyBuffer_Release(&vm);
+    if (us) PyBuffer_Release(&vs);
+    if (ud) PyBuffer_Release(&vd);
+    if (ub) PyBuffer_Release(&vb);
+    if (ush) PyBuffer_Release(&vsh);
+    return NULL;
+}
+
+static PyObject *py_render_scene_3d_band(PyObject *self, PyObject *args) {
+    (void)self;
+    int out_w, out_h, out_y0, out_y1;
+    PyObject *o_cam, *o_brd, *o_ta, *o_tm, *o_ba, *o_bm;
+    PyObject *o_verts, *o_norms, *o_tris, *o_tmats, *o_mats, *o_bg;
+    if (!PyArg_ParseTuple(args, "iiiiOOOOOOOOOOOO",
+            &out_w, &out_h, &out_y0, &out_y1,
+            &o_cam, &o_brd, &o_ta, &o_tm, &o_ba, &o_bm,
+            &o_verts, &o_norms, &o_tris, &o_tmats, &o_mats, &o_bg))
+        return NULL;
+
+    FastCam3D cam;
+    if (!PyArg_ParseTuple(o_cam, "fffffffffffffff",
+            &cam.eye.x, &cam.eye.y, &cam.eye.z,
+            &cam.right.x, &cam.right.y, &cam.right.z,
+            &cam.up.x, &cam.up.y, &cam.up.z,
+            &cam.fwd.x, &cam.fwd.y, &cam.fwd.z,
+            &cam.focal, &cam.cx, &cam.cy))
+        return NULL;
+
+    FastBoard3D brd;
+    if (!PyArg_ParseTuple(o_brd, "fffffiifi",
+            &brd.min_x, &brd.min_y, &brd.max_x, &brd.max_y,
+            &brd.thickness, &brd.tw, &brd.th, &brd.floor_z, &brd.draw_floor_shadow))
+        return NULL;
+
+    FastBg3D bg;
+    if (!PyArg_ParseTuple(o_bg, "ffffffi",
+            &bg.bg_top_r, &bg.bg_top_g, &bg.bg_top_b,
+            &bg.bg_bot_r, &bg.bg_bot_g, &bg.bg_bot_b,
+            &bg.transparent_bg))
+        return NULL;
+
+    Py_ssize_t tex_bytes = (Py_ssize_t)brd.tw * (Py_ssize_t)brd.th * 4;
+    Py_buffer vta, vtm, vba, vbm, vv, vn, vt, vtmats, vmats;
+    int uta = 0, utm = 0, uba = 0, ubm = 0, uv = 0, un = 0, ut = 0, utm2 = 0, uma = 0;
+    const uint8_t *pta = NULL, *ptm = NULL, *pba = NULL, *pbm = NULL;
+    const float *pv = NULL, *pn = NULL;
+    const int32_t *pt = NULL, *ptm2 = NULL;
+    const FastMat3D *pma = NULL;
+    uint32_t ntris = 0, nmats = 0;
+
+    if (opt_u8_buf(o_ta, tex_bytes, &vta, &uta, &pta) < 0 ||
+        opt_u8_buf(o_tm, tex_bytes, &vtm, &utm, &ptm) < 0 ||
+        opt_u8_buf(o_ba, tex_bytes, &vba, &uba, &pba) < 0 ||
+        opt_u8_buf(o_bm, tex_bytes, &vbm, &ubm, &pbm) < 0)
+        goto fail3d;
+
+    if (o_verts != Py_None && o_tris != Py_None) {
+        if (PyObject_GetBuffer(o_verts, &vv, PyBUF_SIMPLE) < 0) goto fail3d;
+        uv = 1; pv = (const float *)vv.buf;
+        if (PyObject_GetBuffer(o_norms, &vn, PyBUF_SIMPLE) < 0) goto fail3d;
+        un = 1; pn = (const float *)vn.buf;
+        if (PyObject_GetBuffer(o_tris, &vt, PyBUF_SIMPLE) < 0) goto fail3d;
+        ut = 1; pt = (const int32_t *)vt.buf;
+        ntris = (uint32_t)(vt.len / (Py_ssize_t)(3 * sizeof(int32_t)));
+        if (PyObject_GetBuffer(o_tmats, &vtmats, PyBUF_SIMPLE) < 0) goto fail3d;
+        utm2 = 1; ptm2 = (const int32_t *)vtmats.buf;
+        if (PyObject_GetBuffer(o_mats, &vmats, PyBUF_SIMPLE) < 0) goto fail3d;
+        uma = 1; pma = (const FastMat3D *)vmats.buf;
+        nmats = (uint32_t)(vmats.len / (Py_ssize_t)sizeof(FastMat3D));
+    }
+
+    Py_ssize_t out_bytes = (Py_ssize_t)(out_y1 - out_y0) * (Py_ssize_t)out_w * 4;
+    PyObject *res = PyBytes_FromStringAndSize(NULL, out_bytes);
+    if (!res) goto fail3d;
+    uint8_t *out = (uint8_t *)PyBytes_AS_STRING(res);
+
+    Py_BEGIN_ALLOW_THREADS
+    render_scene_3d_band_c(out_w, out_h, out_y0, out_y1, &cam, &brd,
+                           pta, ptm, pba, pbm, pv, pn, pt, ntris, ptm2, pma, nmats, &bg, out);
+    Py_END_ALLOW_THREADS
+
+    if (uta) PyBuffer_Release(&vta);
+    if (utm) PyBuffer_Release(&vtm);
+    if (uba) PyBuffer_Release(&vba);
+    if (ubm) PyBuffer_Release(&vbm);
+    if (uv) PyBuffer_Release(&vv);
+    if (un) PyBuffer_Release(&vn);
+    if (ut) PyBuffer_Release(&vt);
+    if (utm2) PyBuffer_Release(&vtmats);
+    if (uma) PyBuffer_Release(&vmats);
+    return res;
+
+fail3d:
+    if (uta) PyBuffer_Release(&vta);
+    if (utm) PyBuffer_Release(&vtm);
+    if (uba) PyBuffer_Release(&vba);
+    if (ubm) PyBuffer_Release(&vbm);
+    if (uv) PyBuffer_Release(&vv);
+    if (un) PyBuffer_Release(&vn);
+    if (ut) PyBuffer_Release(&vt);
+    if (utm2) PyBuffer_Release(&vtmats);
+    if (uma) PyBuffer_Release(&vmats);
+    return NULL;
+}
+
 static PyMethodDef FastMethods[] = {
     {"parse_gerber", (PyCFunction)(void (*)(void))py_parse_gerber, METH_VARARGS | METH_KEYWORDS, "Fast native C11 Gerber parser."},
     {"parse_excellon", (PyCFunction)(void (*)(void))py_parse_excellon, METH_VARARGS | METH_KEYWORDS, "Fast native C11 Excellon parser."},
     {"render_layers_svg", (PyCFunction)(void (*)(void))py_render_layers_svg, METH_VARARGS | METH_KEYWORDS, "Fast native C11 SVG renderer (returns str)."},
     {"render_layers_svg_bytes", (PyCFunction)(void (*)(void))py_render_layers_svg_bytes, METH_VARARGS | METH_KEYWORDS, "Fast native C11 SVG renderer (returns UTF-8 bytes)."},
     {"render_layers_svg_file", (PyCFunction)(void (*)(void))py_render_layers_svg_file, METH_VARARGS | METH_KEYWORDS, "Fast native C11 SVG renderer (writes directly to disk with GIL released)."},
+    {"rasterize_layer_mask", (PyCFunction)py_rasterize_layer_mask, METH_VARARGS, "Fast native C11 2D anti-aliased Gerber layer mask rasterizer."},
+    {"bake_pcb_surface", (PyCFunction)py_bake_pcb_surface, METH_VARARGS, "Fast native C11 physically-based PCB texture & contact shadow baker."},
+    {"render_scene_3d_band", (PyCFunction)py_render_scene_3d_band, METH_VARARGS, "Fast native C11 2x2 SSAA Cook-Torrance GGX PBR 3D band renderer."},
     {NULL, NULL, 0, NULL}
 };
 
